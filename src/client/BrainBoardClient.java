@@ -24,6 +24,10 @@ public class BrainBoardClient {
     // 상단 바
     private JLabel phaseLabel;
     private JLabel timeLabel;
+    private JButton startPause; // 방장만: 타이머 시작·멈춤
+    private JButton nextPhase; // 방장만: 다음 단계
+    private String phase = "WRITE"; // 서버가 알려준 지금 단계
+    private boolean phasePaused = true;
 
     // 가운데 칸 보드
     private JPanel boardPanel; // 칸들을 가로로 붙이는 패널
@@ -110,9 +114,30 @@ public class BrainBoardClient {
         statePanel.setLayout(new FlowLayout(FlowLayout.RIGHT));
         phaseLabel = new JLabel("단계: 쓰기");
         timeLabel = new JLabel("남은 시간  --:--");
+        startPause = new JButton("시작");
+        nextPhase = new JButton("다음 단계");
+
+        // 바라는 상태를 서버에 보내고, 화면은 서버가 돌려준 PhaseChange로 바뀜
+        startPause.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sendMessage(new PhaseChange(phase, !phasePaused));
+            }
+        });
+
+        nextPhase.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sendMessage(new PhaseChange(nextPhaseOf(phase), phasePaused));
+            }
+        });
+
         statePanel.add(phaseLabel);
         statePanel.add(new JLabel("   "));
         statePanel.add(timeLabel);
+        statePanel.add(new JLabel("   "));
+        statePanel.add(startPause);
+        statePanel.add(nextPhase);
 
         topPanel.add(title, BorderLayout.WEST);
         topPanel.add(statePanel, BorderLayout.EAST);
@@ -341,10 +366,19 @@ public class BrainBoardClient {
         // 입장까지 성공해야 채팅·카드·칸 입력 가능
         chatInput.setEnabled(joined);
         send.setEnabled(joined);
-        cardInput.setEnabled(joined);
-        addCard.setEnabled(joined);
-        groupInput.setEnabled(joined);
-        addGroup.setEnabled(joined);
+
+        // 카드는 쓰기 단계, 칸은 쓰기·묶기 단계에서만 (서버도 WRONG_PHASE로 막음)
+        boolean write = "WRITE".equals(phase);
+        boolean editable = write || "GROUP".equals(phase);
+        cardInput.setEnabled(joined && write);
+        addCard.setEnabled(joined && write);
+        groupInput.setEnabled(joined && editable);
+        addGroup.setEnabled(joined && editable);
+
+        // 단계 버튼은 방장만
+        boolean result = "RESULT".equals(phase);
+        startPause.setEnabled(joined && host && !result);
+        nextPhase.setEnabled(joined && host && !result);
     }
 
     private boolean connectToServer() {
@@ -387,6 +421,11 @@ public class BrainBoardClient {
             host = false;
             frame.setTitle("BrainBoard");
             userList.setText("");
+            phase = "WRITE";
+            phasePaused = true;
+            phaseLabel.setText("단계: 쓰기");
+            timeLabel.setText("남은 시간  --:--");
+            startPause.setText("시작");
             resetBoard();
             updateButtonState();
         }
@@ -461,6 +500,8 @@ public class BrainBoardClient {
                 moveCard((CardMove) msg);
             } else if (msg instanceof LockResult) {
                 handleLockResult((LockResult) msg);
+            } else if (msg instanceof PhaseChange) {
+                showPhase((PhaseChange) msg);
             }
         } catch (IOException e) {
             if (receiveThread != null) {
@@ -505,6 +546,7 @@ public class BrainBoardClient {
             userList.append(line + "\n");
         }
         updateTitle();
+        updateButtonState(); // 방장이 바뀌면 단계 버튼도 바뀜
     }
 
     // [12] 새 칸을 맨 오른쪽에 추가
@@ -612,9 +654,52 @@ public class BrainBoardClient {
         return view;
     }
 
+    // [17] 서버가 보낸 단계와 남은 시간 표시
+    private void showPhase(PhaseChange msg) {
+        boolean changed = !msg.phase.equals(phase);
+        phase = msg.phase;
+        phasePaused = msg.paused;
+
+        String label = "단계: " + phaseName(phase);
+        if (msg.paused && msg.remainSec >= 0) {
+            label += " (멈춤)";
+        }
+        phaseLabel.setText(label);
+
+        if (msg.remainSec < 0) {
+            timeLabel.setText("남은 시간  --:--");
+        } else {
+            timeLabel.setText(String.format("남은 시간  %02d:%02d", msg.remainSec / 60, msg.remainSec % 60));
+        }
+        startPause.setText(msg.paused ? "시작" : "멈춤");
+
+        if (changed) {
+            printDisplay("*** '" + phaseName(phase) + "' 단계입니다 ***");
+        }
+        updateButtonState();
+    }
+
+    private String phaseName(String p) {
+        if ("WRITE".equals(p)) return "쓰기";
+        if ("GROUP".equals(p)) return "묶기";
+        if ("VOTE".equals(p)) return "투표";
+        if ("RESULT".equals(p)) return "결과";
+        return p;
+    }
+
+    private String nextPhaseOf(String p) {
+        if ("WRITE".equals(p)) return "GROUP";
+        if ("GROUP".equals(p)) return "VOTE";
+        return "RESULT";
+    }
+
     // [13] 카드를 누르면 서버에 잠금 요청
     private void startDrag(CardView view) {
         if (!joined) {
+            return;
+        }
+        if (!"WRITE".equals(phase) && !"GROUP".equals(phase)) {
+            printDisplay("[알림] 카드는 쓰기·묶기 단계에서만 옮길 수 있습니다.");
             return;
         }
         if (view.isLockedByOther(myName)) {
