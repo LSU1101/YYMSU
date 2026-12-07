@@ -396,7 +396,7 @@ public class BrainBoardServer {
         for (int i = 0; i < users.size(); i++) {
             ClientHandler c = users.get(i);
             if (c.userName != null) {
-                String status = "ONLINE";
+                String status = c.status;
                 if (!c.online) {
                     status = "DISCONNECTED";
                 }
@@ -404,6 +404,41 @@ public class BrainBoardServer {
             }
         }
         return new UserListUpdate(list);
+    }
+
+    // 입장한 사람을 이름으로 찾기
+    private ClientHandler findByName(String name) {
+        for (int i = 0; i < users.size(); i++) {
+            ClientHandler c = users.get(i);
+            if (c.userName != null && c.userName.equals(name)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private String statusName(String status) {
+        if ("AWAY".equals(status)) {
+            return "자리 비움";
+        }
+        if ("BUSY".equals(status)) {
+            return "방해 금지";
+        }
+        if ("DISCONNECTED".equals(status)) {
+            return "오프라인";
+        }
+        return "온라인";
+    }
+
+    // [29] 방장에게 회의를 계속할지 묻기 (본인이 방장이면 묻지 않음)
+    private void askHost(String name, String status, String text) {
+        for (int i = 0; i < users.size(); i++) {
+            ClientHandler c = users.get(i);
+            if (c.host && c.online && !c.userName.equals(name)) {
+                c.sendMessage(new ProceedAsk(name, status, text));
+                return;
+            }
+        }
     }
 
     // 재접속 토큰으로 예전 연결 찾기
@@ -451,6 +486,8 @@ public class BrainBoardServer {
         private long lastHeard = System.currentTimeMillis(); // 마지막으로 무언가 받은 시각
         private long offlineSince; // 끊긴 시각
         private boolean replaced = false; // 재접속한 새 연결이 이 사람을 이어받음
+        private String status = "ONLINE"; // 본인이 고른 상태 (ONLINE, AWAY, BUSY)
+        private boolean kicked = false; // 방장이 내보냄 → 재접속 기다리지 않고 바로 퇴장
 
         public ClientHandler(Socket clientSocket) {
             this.clientSocket = clientSocket;
@@ -505,6 +542,16 @@ public class BrainBoardServer {
                         handlePhase((PhaseChange) msg);
                     } else if (msg instanceof Vote) {
                         handleVote((Vote) msg);
+                    } else if (msg instanceof StatusChange) {
+                        handleStatus((StatusChange) msg);
+                    } else if (msg instanceof ProceedAnswer) {
+                        handleProceed((ProceedAnswer) msg);
+                    } else if (msg instanceof HostTransfer) {
+                        handleHostTransfer((HostTransfer) msg);
+                    } else if (msg instanceof KickRequest) {
+                        handleKick((KickRequest) msg);
+                    } else if (msg instanceof Whisper) {
+                        handleWhisper((Whisper) msg);
                     } else {
                         sendMessage(new ErrorMessage("BAD_REQUEST", "아직 처리하지 않는 요청입니다."));
                     }
@@ -522,7 +569,7 @@ public class BrainBoardServer {
             } finally {
                 if (replaced) {
                     printDisplay(who() + " 예전 연결 정리 (새 연결이 이어받음)");
-                } else if (lost && userName != null && users.contains(this)) {
+                } else if (lost && !kicked && userName != null && users.contains(this)) {
                     goOffline();
                 } else {
                     removeUser();
@@ -588,6 +635,7 @@ public class BrainBoardServer {
             userName = old.userName;
             host = old.host;
             sessionToken = old.sessionToken;
+            status = old.status;
 
             // 끊긴 사이에 잡고 있던 카드가 있으면 풀기
             Vector<IdeaCard> unlocked = board.unlockAll(userName);
@@ -781,6 +829,103 @@ public class BrainBoardServer {
             broadcasting(board.makeVoteResult());
         }
 
+        // [28] 내 상태 바꾸기, 자리 비움이면 방장에게 진행 여부 묻기
+        private void handleStatus(StatusChange req) {
+            if (!"ONLINE".equals(req.status) && !"AWAY".equals(req.status) && !"BUSY".equals(req.status)) {
+                sendMessage(new ErrorMessage("BAD_REQUEST", "없는 상태입니다."));
+                return;
+            }
+
+            status = req.status;
+            broadcasting(new ActivityLog(userName + "님이 '" + statusName(status) + "' 상태로 바꿈"));
+            broadcasting(makeUserList());
+
+            if ("AWAY".equals(status)) {
+                askHost(userName, status, userName + "님이 자리를 비웠습니다. 회의를 계속할까요?");
+            }
+        }
+
+        // [30] 방장의 답: 계속 또는 잠시 멈춤(단계 타이머 멈춤)
+        private void handleProceed(ProceedAnswer req) {
+            if (!host) {
+                sendMessage(new ErrorMessage("NOT_HOST", "방장만 답할 수 있습니다."));
+                return;
+            }
+
+            if (req.proceed) {
+                broadcasting(new ActivityLog("방장 " + userName + "님이 회의를 계속하기로 했습니다."));
+                return;
+            }
+            broadcasting(new ActivityLog("방장 " + userName + "님이 회의를 잠시 멈췄습니다."));
+            if (phase.pause()) {
+                broadcasting(phase.makeMessage()); // 돌던 타이머가 멈춤
+            }
+        }
+
+        // [31] 방장 권한 넘기기
+        private void handleHostTransfer(HostTransfer req) {
+            if (!host) {
+                sendMessage(new ErrorMessage("NOT_HOST", "방장만 권한을 넘길 수 있습니다."));
+                return;
+            }
+            ClientHandler target = findByName(req.targetName);
+            if (target == null || target == this || !target.online) {
+                sendMessage(new ErrorMessage("BAD_REQUEST", "넘길 수 없는 사람입니다."));
+                return;
+            }
+
+            host = false;
+            target.host = true;
+            broadcasting(new ActivityLog(userName + "님이 " + target.userName + "님에게 방장을 넘겼습니다."));
+            broadcasting(makeUserList());
+        }
+
+        // [32][33] 강퇴: 대상에게 Kicked를 보내고 연결을 끊음 → 바로 퇴장 처리
+        private void handleKick(KickRequest req) {
+            if (!host) {
+                sendMessage(new ErrorMessage("NOT_HOST", "방장만 강퇴할 수 있습니다."));
+                return;
+            }
+            ClientHandler target = findByName(req.targetName);
+            if (target == null || target == this) {
+                sendMessage(new ErrorMessage("BAD_REQUEST", "강퇴할 수 없는 사람입니다."));
+                return;
+            }
+
+            String reason = req.reason;
+            if (reason == null || reason.trim().length() == 0) {
+                reason = "방장이 내보냈습니다.";
+            }
+
+            target.kicked = true;
+            if (target.online) {
+                target.sendMessage(new Kicked(reason));
+                target.closeSocket(); // 그 사람의 받는 스레드가 끝나면서 removeUser()
+            } else {
+                target.removeUser(); // 끊겨서 기다리던 사람은 바로 정리
+            }
+        }
+
+        // [34] 귓속말: 받는 사람과 보낸 사람에게만
+        private void handleWhisper(Whisper msg) {
+            if (msg.text == null || msg.text.trim().length() == 0) {
+                sendMessage(new ErrorMessage("BAD_REQUEST", "빈 귓속말은 보낼 수 없습니다."));
+                return;
+            }
+            if (sendBanned(msg.text)) {
+                return;
+            }
+            ClientHandler target = findByName(msg.targetName);
+            if (target == null || target == this || !target.online) {
+                sendMessage(new ErrorMessage("BAD_REQUEST", "귓속말을 보낼 수 없는 사람입니다."));
+                return;
+            }
+
+            msg.senderName = userName;
+            target.sendMessage(msg);
+            sendMessage(msg);
+        }
+
         // [21] 연결이 끊김: 바로 내보내지 않고 60초 동안 재접속을 기다림
         private void goOffline() {
             online = false;
@@ -794,6 +939,7 @@ public class BrainBoardServer {
 
             broadcasting(new ActivityLog(userName + "님의 연결이 끊겼습니다. 60초 안에 돌아오지 않으면 퇴장합니다."));
             broadcasting(makeUserList()); // 목록에 오프라인으로 표시
+            askHost(userName, "DISCONNECTED", userName + "님의 연결이 끊겼습니다. 회의를 계속할까요?");
         }
 
         // [6][7] 퇴장 처리
@@ -824,9 +970,18 @@ public class BrainBoardServer {
                 }
             }
 
-            broadcasting(new ChatMessage("SERVER", userName + "님이 나갔습니다."));
+            if (kicked) {
+                broadcasting(new ChatMessage("SERVER", userName + "님이 강퇴되었습니다."));
+            } else {
+                broadcasting(new ChatMessage("SERVER", userName + "님이 나갔습니다."));
+            }
             broadcasting(makeUserList());
             printDisplay(userName + " 퇴장. 현재 참가자 수: " + joinedCount());
+
+            // 방장이 직접 내보낸 경우가 아니면 남은 방장에게 진행 여부 묻기
+            if (!kicked) {
+                askHost(userName, "LEFT", userName + "님이 나갔습니다. 회의를 계속할까요?");
+            }
         }
 
         // 로그에 표시할 이름 (입장 전에는 이름이 없음)
@@ -1187,6 +1342,15 @@ public class BrainBoardServer {
                 result += "타이머를 시작했습니다.";
             }
             return result.trim();
+        }
+
+        // 진행 여부에서 "잠시 멈춤": 타이머가 돌고 있었으면 멈추고 true
+        public synchronized boolean pause() {
+            if (paused || remainSec < 0) {
+                return false;
+            }
+            paused = true;
+            return true;
         }
 
         // 1초 지남: 시간이 다 되어 다음 단계로 넘어가면 true

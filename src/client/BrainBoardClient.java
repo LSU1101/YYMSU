@@ -27,6 +27,10 @@ public class BrainBoardClient {
     private JButton startTimer; // 방장만: 타이머 시작·멈춤
     private JButton nextPhase; // 방장만: 다음 단계
 
+    // [30] 방장에게만 보이는 진행 여부 질문 (자리 비움·끊김·퇴장 때)
+    private JPanel proceedPanel;
+    private JLabel proceedLabel;
+
     // 진행 단계 (서버가 보낸 PhaseChange로만 바뀜)
     private String[] phases = { "WRITE", "GROUP", "VOTE", "RESULT" };
     private String[] phaseNames = { "쓰기", "묶기", "투표", "결과" };
@@ -50,7 +54,8 @@ public class BrainBoardClient {
     private CardView dragCard; // 지금 끌고 있는 카드
 
     // 오른쪽: 접속자, 최근 활동, 채팅
-    private JTextArea userList;
+    private JList<String> userList; // 우클릭 메뉴를 띄우려고 줄 단위로 고를 수 있는 JList
+    private Vector<String> userNames = new Vector<String>(); // userList 각 줄의 이름 (같은 순서)
     private JTextArea activity;
     private JTextArea display;
     private JTextField chatInput;
@@ -146,6 +151,7 @@ public class BrainBoardClient {
             }
         });
 
+        statePanel.add(createProceedPanel());
         statePanel.add(phaseLabel);
         statePanel.add(new JLabel("   "));
         statePanel.add(timeLabel);
@@ -157,6 +163,40 @@ public class BrainBoardClient {
         topPanel.add(statePanel, BorderLayout.EAST);
 
         return topPanel;
+    }
+
+    // [30] 질문 라벨 + 계속/잠시 멈춤 버튼, 답하면 숨김
+    private JPanel createProceedPanel() {
+        proceedPanel = new JPanel();
+        proceedPanel.setLayout(new FlowLayout(FlowLayout.LEFT));
+        proceedPanel.setBackground(new Color(255, 230, 180));
+
+        proceedLabel = new JLabel();
+        JButton keepGoing = new JButton("계속");
+        JButton pause = new JButton("잠시 멈춤");
+
+        keepGoing.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sendMessage(new ProceedAnswer(true));
+                proceedPanel.setVisible(false);
+            }
+        });
+
+        pause.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sendMessage(new ProceedAnswer(false));
+                proceedPanel.setVisible(false);
+            }
+        });
+
+        proceedPanel.add(proceedLabel);
+        proceedPanel.add(keepGoing);
+        proceedPanel.add(pause);
+        proceedPanel.setVisible(false);
+
+        return proceedPanel;
     }
 
     // 가운데: 칸 보드, 칸이 많아지면 스크롤
@@ -195,8 +235,35 @@ public class BrainBoardClient {
         sidePanel.setLayout(new GridLayout(3, 1));
         sidePanel.setPreferredSize(new Dimension(300, 0));
 
-        userList = new JTextArea();
-        userList.setEditable(false);
+        userList = new JList<String>();
+        userList.addMouseListener(new MouseListener() {
+            // 운영체제마다 팝업을 띄우는 시점이 달라서 누를 때와 뗄 때 모두 확인
+            @Override
+            public void mousePressed(MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    showUserMenu(e);
+                }
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    showUserMenu(e);
+                }
+            }
+
+            @Override
+            public void mouseClicked(MouseEvent e) {
+            }
+
+            @Override
+            public void mouseEntered(MouseEvent e) {
+            }
+
+            @Override
+            public void mouseExited(MouseEvent e) {
+            }
+        });
         activity = new JTextArea();
         activity.setEditable(false);
         activity.setLineWrap(true);
@@ -469,7 +536,9 @@ public class BrainBoardClient {
         host = false;
         voted = false;
         frame.setTitle("BrainBoard");
-        userList.setText("");
+        userNames.clear();
+        userList.setListData(new Vector<String>());
+        proceedPanel.setVisible(false);
         showPhase(new PhaseChange(phases[0], true)); // 단계 표시도 처음으로
         resetBoard();
         updateButtonState();
@@ -552,13 +621,93 @@ public class BrainBoardClient {
     }
 
     // 채팅 보내기, 화면에는 서버가 돌려준 내용만 출력
+    // [34] "/w 이름 내용"으로 쓰면 귓속말
     private void sendChat() {
         String text = chatInput.getText();
         if (text.trim().isEmpty()) {
             return;
         }
-        sendMessage(new ChatMessage(null, text));
+
+        if (text.startsWith("/w ")) {
+            String[] parts = text.split(" ", 3); // "/w", 이름, 내용
+            if (parts.length < 3 || parts[2].trim().isEmpty()) {
+                printDisplay("[알림] 귓속말은 /w 이름 내용 으로 입력하세요.");
+                return;
+            }
+            sendMessage(new Whisper(parts[1], null, parts[2]));
+        } else {
+            sendMessage(new ChatMessage(null, text));
+        }
         chatInput.setText("");
+    }
+
+    // [28][31][32][34] 접속자 목록 우클릭 메뉴: 내 줄이면 상태, 다른 사람이면 방장 권한·강퇴·귓속말
+    private void showUserMenu(MouseEvent e) {
+        if (!joined) {
+            return;
+        }
+        int index = userList.locationToIndex(e.getPoint());
+        if (index < 0 || index >= userNames.size()) {
+            return;
+        }
+        userList.setSelectedIndex(index);
+        final String name = userNames.get(index);
+
+        JPopupMenu menu = new JPopupMenu();
+
+        if (name.equals(myName)) {
+            menu.add(createStatusItem("온라인", "ONLINE"));
+            menu.add(createStatusItem("자리 비움", "AWAY"));
+            menu.add(createStatusItem("방해 금지", "BUSY"));
+        } else {
+            JMenuItem title = new JMenuItem(name + " -메뉴-");
+            title.setEnabled(false);
+            menu.add(title);
+
+            if (host) {
+                JMenuItem giveHost = new JMenuItem("방장 권한 주기");
+                giveHost.addActionListener(new ActionListener() {
+                    @Override
+                    public void actionPerformed(ActionEvent e) {
+                        sendMessage(new HostTransfer(name));
+                    }
+                });
+                menu.add(giveHost);
+
+                JMenuItem kick = new JMenuItem("강퇴하기");
+                kick.addActionListener(new ActionListener() {
+                    @Override
+                    public void actionPerformed(ActionEvent e) {
+                        sendMessage(new KickRequest(name, null));
+                    }
+                });
+                menu.add(kick);
+            }
+
+            JMenuItem whisper = new JMenuItem("귓속말");
+            whisper.addActionListener(new ActionListener() {
+                @Override
+                public void actionPerformed(ActionEvent e) {
+                    chatInput.setText("/w " + name + " ");
+                    chatInput.requestFocus();
+                }
+            });
+            menu.add(whisper);
+        }
+
+        menu.show(userList, e.getX(), e.getY());
+    }
+
+    // 상태 메뉴 항목 하나 (화면 글자, 서버로 보낼 값)
+    private JMenuItem createStatusItem(String text, final String status) {
+        JMenuItem item = new JMenuItem(text);
+        item.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sendMessage(new StatusChange(status));
+            }
+        });
+        return item;
     }
 
     // 카드 등록 요청 (cardId는 서버가 발급)
@@ -616,6 +765,15 @@ public class BrainBoardClient {
                 showPhase((PhaseChange) msg);
             } else if (msg instanceof VoteResult) {
                 showVoteResult((VoteResult) msg);
+            } else if (msg instanceof Whisper) {
+                showWhisper((Whisper) msg);
+            } else if (msg instanceof ProceedAsk) {
+                proceedLabel.setText(((ProceedAsk) msg).text);
+                proceedPanel.setVisible(true);
+            } else if (msg instanceof Kicked) {
+                // [33] 강퇴: 재접속하지 않고 처음 상태로
+                printDisplay("*** 강퇴되었습니다: " + ((Kicked) msg).reason + " ***");
+                disconnect();
             }
         } catch (IOException e) {
             // 접속 끊기를 눌렀거나 재접속으로 새 스레드가 생겼으면 이 스레드는 그냥 끝남
@@ -659,7 +817,8 @@ public class BrainBoardClient {
 
     // [7] 접속자 목록 표시
     private void showUserList(UserListUpdate update) {
-        userList.setText("");
+        Vector<String> lines = new Vector<String>();
+        userNames.clear();
 
         for (int i = 0; i < update.users.size(); i++) {
             UserInfo u = update.users.get(i);
@@ -667,17 +826,35 @@ public class BrainBoardClient {
             if (u.host) {
                 line += " (방장)";
             }
-            if ("DISCONNECTED".equals(u.status)) {
+            if ("AWAY".equals(u.status)) {
+                line += " (자리 비움)";
+            } else if ("BUSY".equals(u.status)) {
+                line += " (방해 금지)";
+            } else if ("DISCONNECTED".equals(u.status)) {
                 line += " (오프라인)";
             }
             if (u.name.equals(myName)) {
                 line += " - 나";
                 host = u.host; // 방장이 바뀌었을 수 있음
             }
-            userList.append(line + "\n");
+            lines.add(line);
+            userNames.add(u.name);
+        }
+        userList.setListData(lines);
+        if (!host) {
+            proceedPanel.setVisible(false); // 방장을 넘겼으면 질문도 치움
         }
         updateTitle();
         updateButtonState(); // 방장이 바뀌면 단계 버튼도 바뀜
+    }
+
+    // [34] 귓속말: 내가 보낸 것과 받은 것을 다르게 표시
+    private void showWhisper(Whisper msg) {
+        if (msg.senderName.equals(myName)) {
+            printDisplay("[귓속말] → " + msg.targetName + ": " + msg.text);
+        } else {
+            printDisplay("[귓속말] " + msg.senderName + " → 나: " + msg.text);
+        }
     }
 
     // [17] 서버가 보낸 단계와 남은 시간 표시
