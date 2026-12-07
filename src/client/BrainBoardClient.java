@@ -33,8 +33,15 @@ public class BrainBoardClient {
     private int phaseIndex = 0;
     private boolean paused = true;
     private int remainSec = -1; // -1이면 타이머 없음
-    private Thread countdownThread; // 남은 시간을 1초마다 줄여서 표시
+    private Thread timerThread; // 1초마다: 남은 시간 표시, 하트비트, 응답 확인
     private boolean voted = false; // 이번 투표에서 이미 투표함 (서버가 보낸 voters로 판단)
+
+    // 끊김 감지·재접속
+    private JLabel connectionLabel;
+    private String sessionToken; // 입장할 때 서버가 준 재접속용 토큰
+    private boolean reconnecting = false;
+    private Thread reconnectThread;
+    private long lastHeard; // 서버에게서 마지막으로 무언가 받은 시각
 
     // 가운데 칸 보드
     private JPanel boardPanel; // 칸들을 가로로 붙이는 패널
@@ -305,6 +312,8 @@ public class BrainBoardClient {
         infoPanel.add(new JLabel("이름: "));
         infoPanel.add(userID);
         infoPanel.add(new JLabel("   서버: " + serverAddress + " : " + serverPort + " (server.txt)"));
+        connectionLabel = new JLabel("   연결: 끊김");
+        infoPanel.add(connectionLabel);
 
         return infoPanel;
     }
@@ -365,10 +374,17 @@ public class BrainBoardClient {
     }
 
     private void updateButtonState() { // 버튼의 상태 관리
-        connect.setEnabled(!connected);
-        disconnect.setEnabled(connected);
-        exit.setEnabled(!connected);
-        userID.setEditable(!connected);
+        // 재접속 중에도 접속 끊기로 그만둘 수 있음
+        connect.setEnabled(!connected && !reconnecting);
+        disconnect.setEnabled(connected || reconnecting);
+        exit.setEnabled(!connected && !reconnecting);
+        userID.setEditable(!connected && !reconnecting);
+
+        if (joined) {
+            connectionLabel.setText("   연결: 연결됨");
+        } else if (!reconnecting) {
+            connectionLabel.setText("   연결: 끊김"); // 재접속 중 표시는 reconnectLoop()가 함
+        }
 
         // 입장까지 성공해야 채팅·카드·칸 입력 가능
         chatInput.setEnabled(joined);
@@ -410,52 +426,129 @@ public class BrainBoardClient {
             });
             receiveThread.start();
 
-            countdownThread = new Thread(new Runnable() {
+            lastHeard = System.currentTimeMillis();
+            timerThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    runCountdown();
+                    runTimer();
                 }
             });
-            countdownThread.start();
+            timerThread.start();
 
             return true;
         } catch (IOException e) {
-            printDisplay("클라이언트 접속 오류> " + e.getMessage());
+            if (!reconnecting) { // 재접속 중에는 실패할 때마다 찍지 않음
+                printDisplay("클라이언트 접속 오류> " + e.getMessage());
+            }
             return false;
         }
     }
 
-    private void disconnect() {
+    // 스레드를 멈추고 소켓만 닫기 (화면은 그대로)
+    private void closeSocket() {
+        receiveThread = null;
+        timerThread = null;
         try {
-            receiveThread = null;
-            countdownThread = null;
             if (socket != null) {
                 socket.close();
             }
         } catch (IOException e) {
             printDisplay("클라이언트 종료 오류> " + e.getMessage());
-        } finally {
-            connected = false;
-            joined = false;
-            host = false;
-            voted = false;
-            frame.setTitle("BrainBoard");
-            userList.setText("");
-            showPhase(new PhaseChange(phases[0], true)); // 단계 표시도 처음으로
-            resetBoard();
-            updateButtonState();
         }
     }
 
-    private void sendMessage(Message msg) {
+    // 접속 끊기 버튼, 재접속 실패: 모두 처음 상태로
+    private void disconnect() {
+        reconnectThread = null;
+        reconnecting = false;
+        sessionToken = null;
+        closeSocket();
+
+        connected = false;
+        joined = false;
+        host = false;
+        voted = false;
+        frame.setTitle("BrainBoard");
+        userList.setText("");
+        showPhase(new PhaseChange(phases[0], true)); // 단계 표시도 처음으로
+        resetBoard();
+        updateButtonState();
+    }
+
+    // 화면 스레드와 하트비트를 보내는 타이머 스레드가 같은 out에 쓰므로 synchronized
+    // 보내기에 실패하면 소켓을 닫아 받는 스레드가 끊김으로 처리하게 함
+    private synchronized void sendMessage(Message msg) {
+        if (!connected) {
+            return;
+        }
         try {
             out.writeObject(msg);
             out.flush();
             out.reset();
         } catch (IOException e) {
             printDisplay("메시지 보내기 오류> " + e.getMessage());
-            disconnect();
+            try {
+                socket.close();
+            } catch (IOException ex) {
+                printDisplay("클라이언트 종료 오류> " + ex.getMessage());
+            }
         }
+    }
+
+    // [21] 서버가 끊김: 화면은 그대로 두고 2초마다 다시 접속 (최대 30번 = 60초)
+    private void connectionLost() {
+        if (!joined) {
+            printDisplay("서버 연결이 끊어졌습니다.");
+            disconnect();
+            return;
+        }
+
+        printDisplay("서버 연결이 끊어졌습니다. 다시 연결합니다...");
+        closeSocket();
+        connected = false;
+        joined = false;
+        reconnecting = true;
+        updateButtonState();
+        startReconnect();
+    }
+
+    private void startReconnect() {
+        reconnectThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                reconnectLoop();
+            }
+        });
+        reconnectThread.start();
+    }
+
+    private void reconnectLoop() {
+        for (int i = 1; i <= 30; i++) {
+            if (reconnectThread != Thread.currentThread()) {
+                return; // 접속 끊기를 누름
+            }
+            connectionLabel.setText("   연결: 재접속 중 (" + i + "/30)");
+
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (reconnectThread != Thread.currentThread()) {
+                return;
+            }
+
+            if (connectToServer()) {
+                connected = true;
+                // [22] 토큰이 있으면 같은 사람으로 복구, 없으면 같은 이름으로 새로 입장
+                sendMessage(new JoinRequest(myName, sessionToken));
+                updateButtonState();
+                return;
+            }
+        }
+
+        printDisplay("서버에 다시 연결하지 못했습니다.");
+        disconnect();
     }
 
     // 채팅 보내기, 화면에는 서버가 돌려준 내용만 출력
@@ -492,8 +585,11 @@ public class BrainBoardClient {
     private void receiveMessage() {
         try {
             Message msg = (Message) in.readObject();
+            lastHeard = System.currentTimeMillis();
 
-            if (msg instanceof JoinResult) {
+            if (msg instanceof Heartbeat) {
+                return; // 서버가 살아 있다는 것만 확인
+            } else if (msg instanceof JoinResult) {
                 handleJoinResult((JoinResult) msg);
             } else if (msg instanceof ChatMessage) {
                 ChatMessage chat = (ChatMessage) msg;
@@ -522,9 +618,9 @@ public class BrainBoardClient {
                 showVoteResult((VoteResult) msg);
             }
         } catch (IOException e) {
-            if (receiveThread != null) {
-                printDisplay("서버 연결이 끊어졌습니다.");
-                disconnect();
+            // 접속 끊기를 눌렀거나 재접속으로 새 스레드가 생겼으면 이 스레드는 그냥 끝남
+            if (receiveThread == Thread.currentThread()) {
+                connectionLost();
             }
         } catch (ClassNotFoundException e) {
             printDisplay("객체 읽기 오류> " + e.getMessage());
@@ -534,12 +630,26 @@ public class BrainBoardClient {
     // [3][4] 입장 결과
     private void handleJoinResult(JoinResult result) {
         if (result.ok) {
+            if (reconnecting) {
+                printDisplay("*** 서버에 다시 연결되었습니다 ***");
+                resetBoard(); // 이어서 서버가 지금 보드를 다시 보내줌
+            } else {
+                printDisplay("입장했습니다.");
+            }
+            reconnecting = false;
             joined = true;
             myName = userID.getText().trim();
             host = result.host;
+            sessionToken = result.sessionToken;
             updateTitle();
-            printDisplay("입장했습니다.");
             updateButtonState();
+        } else if (reconnecting && sessionToken != null) {
+            // 토큰이 만료됨 (60초가 지났거나 서버가 다시 시작됨) → 같은 이름으로 새로 입장
+            printDisplay("[알림] " + result.reason + " 새로 입장합니다.");
+            sessionToken = null;
+            closeSocket();
+            connected = false;
+            startReconnect();
         } else {
             // 서버가 연결을 끊으므로 이쪽도 정리하고, 이름을 바꿔 다시 접속하게 함
             printDisplay("입장 실패: " + result.reason);
@@ -556,6 +666,9 @@ public class BrainBoardClient {
             String line = u.name;
             if (u.host) {
                 line += " (방장)";
+            }
+            if ("DISCONNECTED".equals(u.status)) {
+                line += " (오프라인)";
             }
             if (u.name.equals(myName)) {
                 line += " - 나";
@@ -614,18 +727,39 @@ public class BrainBoardClient {
         timeLabel.setText("남은 시간  " + text + sec);
     }
 
-    // 1초마다 남은 시간 1 줄이기 (단계가 넘어가는 건 서버가 정해서 알려줌)
-    private void runCountdown() {
-        while (countdownThread == Thread.currentThread()) {
+    // 1초마다: 남은 시간 1 줄이기 (단계가 넘어가는 건 서버가 정해서 알려줌)
+    // 2초마다: [21] 하트비트 보내기, 5초 동안 서버에게서 아무것도 안 오면 끊김
+    private void runTimer() {
+        int count = 0;
+
+        while (timerThread == Thread.currentThread()) {
             try {
                 Thread.sleep(1000);
             } catch (InterruptedException e) {
                 return;
             }
+            if (timerThread != Thread.currentThread()) {
+                return;
+            }
+            count++;
 
             if (!paused && remainSec > 0) {
                 remainSec--;
                 showTime();
+            }
+
+            if (count % 2 == 0) {
+                sendMessage(new Heartbeat());
+            }
+
+            if (System.currentTimeMillis() - lastHeard > 5000) {
+                printDisplay("[알림] 서버 응답이 5초 동안 없습니다.");
+                try {
+                    socket.close(); // 받는 스레드가 끊김으로 처리 → connectionLost()
+                } catch (IOException e) {
+                    printDisplay("클라이언트 종료 오류> " + e.getMessage());
+                }
+                return;
             }
         }
     }

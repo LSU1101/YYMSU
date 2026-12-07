@@ -17,6 +17,12 @@ public class BrainBoardServer {
     private JButton disconnect;
     private JButton exit;
     private JTextArea display;
+    private Vector<String> logs = new Vector<String>(); // 지금까지의 로그 전부 (필터를 바꾸면 다시 표시)
+    private JTextField filterInput; // 이 글자가 들어간 줄만 보기
+    private JCheckBox hideHeartbeat;
+    private JTextField bannedInput;
+    private JLabel bannedLabel;
+    private Vector<String> bannedWords = new Vector<String>();
     private int port;
     private ServerSocket serverSocket;
     private Thread acceptThread;
@@ -32,14 +38,104 @@ public class BrainBoardServer {
 
         buildGUI();
 
-        frame.setBounds(200, 100, 700, 500);
+        frame.setBounds(200, 100, 760, 560);
         frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         frame.setVisible(true);
     }
 
     private void buildGUI() {
+        frame.add(createSettingPanel(), BorderLayout.NORTH);
         frame.add(createDisplayPanel(), BorderLayout.CENTER);
         frame.add(createControlPanel(), BorderLayout.SOUTH);
+    }
+
+    // 위쪽: 로그 필터, 금지어 관리
+    private JPanel createSettingPanel() {
+        JPanel settingPanel = new JPanel();
+        settingPanel.setLayout(new GridLayout(2, 1));
+
+        JPanel filterPanel = new JPanel();
+        filterPanel.setLayout(new FlowLayout(FlowLayout.LEFT));
+        filterInput = new JTextField(15);
+        JButton applyFilter = new JButton("적용");
+        hideHeartbeat = new JCheckBox("하트비트 숨기기", true);
+
+        ActionListener filterListener = new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                refreshDisplay();
+            }
+        };
+        filterInput.addActionListener(filterListener);
+        applyFilter.addActionListener(filterListener);
+        hideHeartbeat.addActionListener(filterListener);
+
+        filterPanel.add(new JLabel("로그 필터 (이 글자가 들어간 줄만): "));
+        filterPanel.add(filterInput);
+        filterPanel.add(applyFilter);
+        filterPanel.add(hideHeartbeat);
+
+        JPanel bannedPanel = new JPanel();
+        bannedPanel.setLayout(new FlowLayout(FlowLayout.LEFT));
+        bannedInput = new JTextField(10);
+        JButton addBanned = new JButton("추가");
+        JButton removeBanned = new JButton("삭제");
+        bannedLabel = new JLabel();
+
+        addBanned.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                String word = bannedInput.getText().trim();
+                if (word.length() > 0 && !bannedWords.contains(word)) {
+                    bannedWords.add(word);
+                    printDisplay("금지어 추가 > " + word);
+                }
+                bannedInput.setText("");
+                showBannedWords();
+            }
+        });
+
+        removeBanned.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                String word = bannedInput.getText().trim();
+                if (bannedWords.removeElement(word)) {
+                    printDisplay("금지어 삭제 > " + word);
+                }
+                bannedInput.setText("");
+                showBannedWords();
+            }
+        });
+
+        bannedPanel.add(new JLabel("금지어: "));
+        bannedPanel.add(bannedInput);
+        bannedPanel.add(addBanned);
+        bannedPanel.add(removeBanned);
+        bannedPanel.add(bannedLabel);
+
+        bannedWords.add("바보");
+        bannedWords.add("멍청이");
+        showBannedWords();
+
+        settingPanel.add(filterPanel);
+        settingPanel.add(bannedPanel);
+
+        return settingPanel;
+    }
+
+    private void showBannedWords() {
+        bannedLabel.setText("   목록: " + bannedWords);
+    }
+
+    // 금지어가 들어 있으면 그 단어, 없으면 null
+    private String findBannedWord(String text) {
+        Vector<String> list = new Vector<String>(bannedWords); // 화면에서 바뀌는 중일 수 있어서 복사본으로
+        for (int i = 0; i < list.size(); i++) {
+            if (text.contains(list.get(i))) {
+                return list.get(i);
+            }
+        }
+        return null;
     }
 
     private JPanel createDisplayPanel() {
@@ -161,24 +257,51 @@ public class BrainBoardServer {
         }
 
         // 접속 중인 클라이언트 연결도 모두 닫기
-        // 닫는 동안 users에서 빠져나가므로 복사본으로 반복
+        // 목록을 먼저 비워서 끊김 대기(오프라인) 상태로 남는 사람이 없게 함
         Vector<ClientHandler> list = new Vector<ClientHandler>(users);
+        users.clear();
         for (int i = 0; i < list.size(); i++) {
             list.get(i).closeSocket();
         }
     }
 
+    // 로그는 전부 저장해 두고, 필터에 맞는 줄만 화면에 표시
     private void printDisplay(String msg) {
-        display.append(msg + "\n");
+        logs.add(msg);
+        if (matchesFilter(msg)) {
+            display.append(msg + "\n");
+            display.setCaretPosition(display.getDocument().getLength());
+        }
+    }
+
+    private boolean matchesFilter(String line) {
+        if (hideHeartbeat.isSelected() && line.contains("[하트비트]")) {
+            return false;
+        }
+        String word = filterInput.getText().trim();
+        return word.length() == 0 || line.contains(word);
+    }
+
+    // 필터를 바꾸면 저장한 로그를 처음부터 다시 표시
+    private void refreshDisplay() {
+        display.setText("");
+        Vector<String> list = new Vector<String>(logs);
+        for (int i = 0; i < list.size(); i++) {
+            if (matchesFilter(list.get(i))) {
+                display.append(list.get(i) + "\n");
+            }
+        }
         display.setCaretPosition(display.getDocument().getLength());
     }
 
-    // 입장한 모든 사람에게 보내기 (ClientHandler와 타이머 스레드가 같이 씀)
+    // 입장해서 연결되어 있는 모든 사람에게 보내기 (ClientHandler와 타이머 스레드가 같이 씀)
+    // 보내는 동안 누가 나갈 수 있어서 복사본으로 반복
     private void broadcastAll(Message msg) {
         printDisplay("방송 > " + msg);
-        for (int i = 0; i < users.size(); i++) {
-            ClientHandler c = users.get(i);
-            if (c.userName != null) {
+        Vector<ClientHandler> list = new Vector<ClientHandler>(users);
+        for (int i = 0; i < list.size(); i++) {
+            ClientHandler c = list.get(i);
+            if (c.userName != null && c.online) {
                 c.send(msg);
             }
         }
@@ -242,20 +365,56 @@ public class BrainBoardServer {
                 printDisplay("시간 종료 > '" + phase.getName() + "' 단계로 넘어감");
                 announcePhase("시간이 다 되어 '" + phase.getName() + "' 단계로 넘어갑니다.");
             }
+            checkConnections();
         }
     }
 
-    // 입장을 마친 사람들의 목록 만들기
+    // [21] 5초 동안 아무것도 안 온 연결은 끊고, 60초 안에 다시 안 들어온 사람은 퇴장
+    private void checkConnections() {
+        long now = System.currentTimeMillis();
+        Vector<ClientHandler> list = new Vector<ClientHandler>(users);
+
+        for (int i = 0; i < list.size(); i++) {
+            ClientHandler c = list.get(i);
+            if (c.userName == null) {
+                continue;
+            }
+            if (c.online && now - c.lastHeard > 5000) {
+                printDisplay(c.userName + " 응답 없음 (5초) > 연결 끊음");
+                c.closeSocket(); // 받는 스레드가 끊김으로 처리 → goOffline()
+            } else if (!c.online && now - c.offlineSince > 60000) {
+                printDisplay(c.userName + " 60초 동안 재접속 없음 > 퇴장 처리");
+                c.removeUser();
+            }
+        }
+    }
+
+    // 입장을 마친 사람들의 목록 만들기 (끊김 대기 중인 사람은 DISCONNECTED)
     private UserListUpdate makeUserList() {
         Vector<UserInfo> list = new Vector<UserInfo>();
 
         for (int i = 0; i < users.size(); i++) {
             ClientHandler c = users.get(i);
             if (c.userName != null) {
-                list.add(new UserInfo(c.userName, c.host, "ONLINE"));
+                String status = "ONLINE";
+                if (!c.online) {
+                    status = "DISCONNECTED";
+                }
+                list.add(new UserInfo(c.userName, c.host, status));
             }
         }
         return new UserListUpdate(list);
+    }
+
+    // 재접속 토큰으로 예전 연결 찾기
+    private ClientHandler findByToken(String token) {
+        for (int i = 0; i < users.size(); i++) {
+            ClientHandler c = users.get(i);
+            if (token.equals(c.sessionToken)) {
+                return c;
+            }
+        }
+        return null;
     }
 
     // 입장을 마친 사람 수
@@ -287,12 +446,19 @@ public class BrainBoardServer {
         private String userId; // 입장 전에는 null
         private String userName; // 입장 전에는 null
         private boolean host = false;
+        private String sessionToken; // 재접속할 때 같은 사람인지 확인
+        private boolean online = true; // false면 연결이 끊겨 재접속을 기다리는 중
+        private long lastHeard = System.currentTimeMillis(); // 마지막으로 무언가 받은 시각
+        private long offlineSince; // 끊긴 시각
+        private boolean replaced = false; // 재접속한 새 연결이 이 사람을 이어받음
 
         public ClientHandler(Socket clientSocket) {
             this.clientSocket = clientSocket;
         }
 
         private void receiveMessages(Socket cs) {
+            boolean lost = true; // 정상 종료가 아니면 끊김으로 봄
+
             try {
                 // 출력 스트림을 먼저 만들고 flush (양쪽이 입력 스트림부터 만들면 서로 기다리며 멈춤)
                 out = new ObjectOutputStream(new BufferedOutputStream(cs.getOutputStream()));
@@ -301,7 +467,14 @@ public class BrainBoardServer {
 
                 while (true) {
                     Message msg = (Message) in.readObject();
+                    lastHeard = System.currentTimeMillis();
                     printDisplay("수신 < " + who() + ": " + msg);
+
+                    // [21] 연결 확인은 바로 돌려줌
+                    if (msg instanceof Heartbeat) {
+                        sendMessage(new Heartbeat());
+                        continue;
+                    }
 
                     // 입장 전에는 JoinRequest만 받기
                     if (userName == null) {
@@ -336,18 +509,34 @@ public class BrainBoardServer {
                         sendMessage(new ErrorMessage("BAD_REQUEST", "아직 처리하지 않는 요청입니다."));
                     }
                 }
-            } catch (IOException e) {
+            } catch (EOFException e) {
+                // 상대가 소켓을 정상적으로 닫음 = 접속 끊기 버튼, 창 닫기
                 printDisplay(who() + " 연결 종료");
+                lost = false;
+            } catch (IOException e) {
+                // 응답 없음으로 서버가 끊었거나 네트워크 문제 → 재접속 기다림
+                printDisplay(who() + " 연결 끊김> " + e.getMessage());
             } catch (ClassNotFoundException e) {
                 printDisplay("객체 읽기 오류> " + e.getMessage());
+                lost = false;
             } finally {
-                removeUser();
+                if (replaced) {
+                    printDisplay(who() + " 예전 연결 정리 (새 연결이 이어받음)");
+                } else if (lost && userName != null && users.contains(this)) {
+                    goOffline();
+                } else {
+                    removeUser();
+                }
                 closeSocket();
             }
         }
 
         // [2] 입장 요청 처리, 성공하면 true
         private boolean handleJoin(JoinRequest req) {
+            if (req.sessionToken != null) {
+                return handleRejoin(req.sessionToken);
+            }
+
             String name = req.userName;
             if (name != null) {
                 name = name.trim();
@@ -366,11 +555,57 @@ public class BrainBoardServer {
             userId = "U" + userCount;
             host = (joinedCount() == 0); // 첫 입장자가 방장
             userName = name;
+            sessionToken = userId + "-" + System.currentTimeMillis();
 
-            // [3] 본인에게 입장 성공 (sessionToken은 재접속 기능에서 사용 예정)
-            sendMessage(new JoinResult(true, userId, null, host, null));
+            // [3] 본인에게 입장 성공, 재접속할 때 쓸 토큰도 같이
+            sendMessage(new JoinResult(true, userId, sessionToken, host, null));
+            sendBoard();
 
-            // 늦게 들어온 사람에게 지금까지의 칸과 카드 보내기
+            // [5][7] 전체에 입장 안내와 접속자 목록
+            broadcasting(new ChatMessage("SERVER", userName + "님이 입장했습니다."));
+            broadcasting(makeUserList());
+            printDisplay("새 참가자: " + userName + " / 현재 참가자 수: " + joinedCount());
+            return true;
+        }
+
+        // [22] 재접속: 토큰이 맞으면 예전 연결의 이름·방장 여부를 이어받음
+        private boolean handleRejoin(String token) {
+            ClientHandler old = findByToken(token);
+            if (old == null) {
+                // 60초가 지나 퇴장 처리됐거나 서버가 다시 시작됨 → 클라이언트가 새로 입장
+                sendMessage(new JoinResult(false, null, null, false, "세션이 만료되었습니다."));
+                return false;
+            }
+
+            // 서버가 아직 끊김을 모르는 예전 연결이면 조용히 닫기
+            old.replaced = true;
+            users.removeElement(old);
+            if (old.online) {
+                old.closeSocket();
+            }
+
+            userId = old.userId;
+            userName = old.userName;
+            host = old.host;
+            sessionToken = old.sessionToken;
+
+            // 끊긴 사이에 잡고 있던 카드가 있으면 풀기
+            Vector<IdeaCard> unlocked = board.unlockAll(userName);
+            for (int i = 0; i < unlocked.size(); i++) {
+                broadcasting(unlocked.get(i));
+            }
+
+            sendMessage(new JoinResult(true, userId, sessionToken, host, null));
+            sendBoard();
+
+            broadcasting(new ActivityLog(userName + "님이 다시 연결되었습니다."));
+            broadcasting(makeUserList());
+            printDisplay("재접속: " + userName);
+            return true;
+        }
+
+        // 입장 직후 본인에게 지금까지의 칸·카드·단계·투표 보내기
+        private void sendBoard() {
             for (int i = 0; i < board.groups.size(); i++) {
                 sendMessage(board.groups.get(i));
             }
@@ -381,12 +616,6 @@ public class BrainBoardServer {
             if (phase.isVoting() || phase.isResult()) {
                 sendMessage(board.makeVoteResult()); // 지금까지의 투표 순위
             }
-
-            // [5][7] 전체에 입장 안내와 접속자 목록
-            broadcasting(new ChatMessage("SERVER", userName + "님이 입장했습니다."));
-            broadcasting(makeUserList());
-            printDisplay("새 참가자: " + userName + " / 현재 참가자 수: " + joinedCount());
-            return true;
         }
 
         // [9] 채팅: 보낸 사람 이름을 붙여 전체에 전달
@@ -395,8 +624,21 @@ public class BrainBoardServer {
                 sendMessage(new ErrorMessage("BAD_REQUEST", "빈 메시지는 보낼 수 없습니다."));
                 return;
             }
+            if (sendBanned(msg.text)) {
+                return;
+            }
             msg.senderName = userName;
             broadcasting(msg);
+        }
+
+        // 금지어가 있으면 보낸 사람에게 BANNED_WORD를 보내고 true
+        private boolean sendBanned(String text) {
+            String word = findBannedWord(text);
+            if (word == null) {
+                return false;
+            }
+            sendMessage(new ErrorMessage("BANNED_WORD", "금지어('" + word + "')가 들어 있어 보낼 수 없습니다."));
+            return true;
         }
 
         // [10][11] 카드 등록: 번호를 붙여 미분류 칸에 넣고 전체에 전달
@@ -407,6 +649,9 @@ public class BrainBoardServer {
             }
             if (req.text == null || req.text.trim().length() == 0) {
                 sendMessage(new ErrorMessage("BAD_REQUEST", "카드 내용을 입력하세요."));
+                return;
+            }
+            if (sendBanned(req.text)) {
                 return;
             }
 
@@ -423,6 +668,9 @@ public class BrainBoardServer {
             }
             if (req.name == null || req.name.trim().length() == 0) {
                 sendMessage(new ErrorMessage("BAD_REQUEST", "칸 이름을 입력하세요."));
+                return;
+            }
+            if (sendBanned(req.name)) {
                 return;
             }
 
@@ -533,9 +781,26 @@ public class BrainBoardServer {
             broadcasting(board.makeVoteResult());
         }
 
+        // [21] 연결이 끊김: 바로 내보내지 않고 60초 동안 재접속을 기다림
+        private void goOffline() {
+            online = false;
+            offlineSince = System.currentTimeMillis();
+
+            // [16] 끊긴 사람이 잡고 있던 카드는 바로 잠금 해제
+            Vector<IdeaCard> unlocked = board.unlockAll(userName);
+            for (int i = 0; i < unlocked.size(); i++) {
+                broadcasting(unlocked.get(i));
+            }
+
+            broadcasting(new ActivityLog(userName + "님의 연결이 끊겼습니다. 60초 안에 돌아오지 않으면 퇴장합니다."));
+            broadcasting(makeUserList()); // 목록에 오프라인으로 표시
+        }
+
         // [6][7] 퇴장 처리
         private void removeUser() {
-            users.removeElement(this);
+            if (!users.removeElement(this)) {
+                return; // 이미 목록에서 빠짐 (서버 종료 등)
+            }
 
             if (userName == null) {
                 return; // 입장 전에 나간 경우는 안내 없음
@@ -547,11 +812,11 @@ public class BrainBoardServer {
                 broadcasting(unlocked.get(i));
             }
 
-            // 방장이 나가면 남은 사람 중 첫 번째가 방장
+            // 방장이 나가면 연결되어 있는 사람 중 첫 번째가 방장
             if (host) {
                 for (int i = 0; i < users.size(); i++) {
                     ClientHandler c = users.get(i);
-                    if (c.userName != null) {
+                    if (c.userName != null && c.online) {
                         c.host = true;
                         broadcasting(new ActivityLog(c.userName + "님이 방장이 되었습니다."));
                         break;
