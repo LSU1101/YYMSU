@@ -22,6 +22,8 @@ public class BrainBoardServer {
     private Thread acceptThread;
     private Vector<ClientHandler> users = new Vector<ClientHandler>();
     private BoardManager board = new BoardManager();
+    private PhaseManager phase = new PhaseManager();
+    private Thread timerThread; // 1초마다 남은 시간 줄이기
     private int userCount = 0; // userId 발급용 번호
 
     public BrainBoardServer(int port) {
@@ -69,6 +71,14 @@ public class BrainBoardServer {
                     }
                 });
                 acceptThread.start();
+
+                timerThread = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        runTimer();
+                    }
+                });
+                timerThread.start();
 
                 connect.setEnabled(false);
                 disconnect.setEnabled(true);
@@ -137,6 +147,9 @@ public class BrainBoardServer {
     }
 
     private void disconnect() {
+        timerThread = null;
+        phase.reset(); // 다시 시작하면 쓰기 단계부터
+
         try {
             acceptThread = null;
             if (serverSocket != null) {
@@ -157,6 +170,47 @@ public class BrainBoardServer {
     private void printDisplay(String msg) {
         display.append(msg + "\n");
         display.setCaretPosition(display.getDocument().getLength());
+    }
+
+    // 입장한 모든 사람에게 보내기 (ClientHandler와 타이머 스레드가 같이 씀)
+    private void broadcastAll(Message msg) {
+        printDisplay("방송 > " + msg);
+        for (int i = 0; i < users.size(); i++) {
+            ClientHandler c = users.get(i);
+            if (c.userName != null) {
+                c.send(msg);
+            }
+        }
+    }
+
+    // 단계가 바뀐 뒤 전체에 알리기
+    private void announcePhase(String text) {
+        // 투표·결과 단계에서는 카드를 못 옮기므로 잡혀 있던 카드는 모두 풀기
+        if (!phase.canMoveCard()) {
+            Vector<IdeaCard> unlocked = board.unlockEveryone();
+            for (int i = 0; i < unlocked.size(); i++) {
+                broadcastAll(unlocked.get(i));
+            }
+        }
+        broadcastAll(new ActivityLog(text));
+        broadcastAll(phase.makeMessage());
+    }
+
+    // 1초마다 남은 시간을 줄이고, 다 되면 다음 단계로
+    // 매초 보내지는 않음 (남은 시간은 클라이언트가 직접 셈)
+    private void runTimer() {
+        while (timerThread == Thread.currentThread()) {
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                return;
+            }
+
+            if (phase.tick()) {
+                printDisplay("시간 종료 > '" + phase.getName() + "' 단계로 넘어감");
+                announcePhase("시간이 다 되어 '" + phase.getName() + "' 단계로 넘어갑니다.");
+            }
+        }
     }
 
     // 입장을 마친 사람들의 목록 만들기
@@ -242,6 +296,8 @@ public class BrainBoardServer {
                         handleLock((LockRequest) msg);
                     } else if (msg instanceof CardMove) {
                         handleMove((CardMove) msg);
+                    } else if (msg instanceof PhaseChange) {
+                        handlePhase((PhaseChange) msg);
                     } else {
                         sendMessage(new ErrorMessage("BAD_REQUEST", "아직 처리하지 않는 요청입니다."));
                     }
@@ -287,6 +343,7 @@ public class BrainBoardServer {
             for (int i = 0; i < board.cards.size(); i++) {
                 sendMessage(board.cards.get(i));
             }
+            sendMessage(phase.makeMessage()); // 지금 단계와 남은 시간
 
             // [5][7] 전체에 입장 안내와 접속자 목록
             broadcasting(new ChatMessage("SERVER", userName + "님이 입장했습니다."));
@@ -307,6 +364,10 @@ public class BrainBoardServer {
 
         // [10][11] 카드 등록: 번호를 붙여 미분류 칸에 넣고 전체에 전달
         private void handleCard(IdeaCard req) {
+            if (!phase.canAddCard()) {
+                sendMessage(new ErrorMessage("WRONG_PHASE", "카드는 쓰기 단계에서만 등록할 수 있습니다."));
+                return;
+            }
             if (req.text == null || req.text.trim().length() == 0) {
                 sendMessage(new ErrorMessage("BAD_REQUEST", "카드 내용을 입력하세요."));
                 return;
@@ -319,6 +380,10 @@ public class BrainBoardServer {
 
         // [12] 칸 만들기: 번호를 붙여 전체에 전달
         private void handleGroup(Group req) {
+            if (!phase.canMoveCard()) {
+                sendMessage(new ErrorMessage("WRONG_PHASE", "칸은 쓰기·묶기 단계에서만 만들 수 있습니다."));
+                return;
+            }
             if (req.name == null || req.name.trim().length() == 0) {
                 sendMessage(new ErrorMessage("BAD_REQUEST", "칸 이름을 입력하세요."));
                 return;
@@ -344,6 +409,12 @@ public class BrainBoardServer {
                 return;
             }
 
+            // 잠금 해제는 언제나 되고, 잠금은 쓰기·묶기 단계에서만
+            if (!phase.canMoveCard()) {
+                sendMessage(new ErrorMessage("WRONG_PHASE", "카드는 쓰기·묶기 단계에서만 옮길 수 있습니다."));
+                return;
+            }
+
             // 잠금: 먼저 잡은 한 명만 성공
             boolean granted = board.lock(card, userName);
             LockResult result = new LockResult(card.cardId, granted, card.lockedBy);
@@ -364,6 +435,15 @@ public class BrainBoardServer {
                 return;
             }
 
+            // 끄는 도중에 투표 단계로 넘어간 경우: 이동은 거절하고 잡은 카드는 풀기
+            if (!phase.canMoveCard()) {
+                sendMessage(new ErrorMessage("WRONG_PHASE", "카드는 쓰기·묶기 단계에서만 옮길 수 있습니다."));
+                if (board.unlock(card, userName)) {
+                    broadcasting(card);
+                }
+                return;
+            }
+
             boolean moved = board.move(card, req, userName);
             if (!moved) {
                 sendMessage(new ErrorMessage("LOCK_DENIED", "먼저 카드를 잡아야 옮길 수 있습니다."));
@@ -374,6 +454,24 @@ public class BrainBoardServer {
             broadcasting(req);
             broadcasting(card); // 잠금 풀린 카드
             broadcasting(new ActivityLog(userName + "님이 '" + card.text + "' 카드를 '" + board.groupName(card.groupId) + "' 칸으로 옮김"));
+        }
+
+        // [17] 단계 바꾸기, 타이머 시작·멈춤 (방장만)
+        private void handlePhase(PhaseChange req) {
+            if (!host) {
+                sendMessage(new ErrorMessage("NOT_HOST", "방장만 단계를 바꿀 수 있습니다."));
+                return;
+            }
+
+            String result = phase.change(req.phase, req.paused);
+            if (result == null) {
+                sendMessage(new ErrorMessage("BAD_REQUEST", "없는 단계입니다."));
+                return;
+            }
+            if (result.length() == 0) {
+                return; // 바뀐 것이 없음
+            }
+            announcePhase(userName + "님이 " + result);
         }
 
         // [6][7] 퇴장 처리
@@ -443,13 +541,7 @@ public class BrainBoardServer {
 
         // 입장한 모든 사람에게 보내기
         private void broadcasting(Message msg) {
-            printDisplay("방송 > " + msg);
-            for (int i = 0; i < users.size(); i++) {
-                ClientHandler c = users.get(i);
-                if (c.userName != null) {
-                    c.send(msg);
-                }
-            }
+            broadcastAll(msg);
         }
 
         @Override
@@ -552,6 +644,20 @@ public class BrainBoardServer {
             return unlocked;
         }
 
+        // 모든 카드의 잠금을 풀고, 풀린 카드 목록 돌려주기 (투표 단계로 넘어갈 때)
+        public synchronized Vector<IdeaCard> unlockEveryone() {
+            Vector<IdeaCard> unlocked = new Vector<IdeaCard>();
+
+            for (int i = 0; i < cards.size(); i++) {
+                IdeaCard card = cards.get(i);
+                if (card.lockedBy != null) {
+                    card.lockedBy = null;
+                    unlocked.add(card);
+                }
+            }
+            return unlocked;
+        }
+
         // 카드를 다른 칸의 toIndex번째로 옮기고 잠금 해제, 잠근 사람이 아니면 false
         public synchronized boolean move(IdeaCard card, CardMove move, String name) {
             if (!name.equals(card.lockedBy)) {
@@ -615,6 +721,95 @@ public class BrainBoardServer {
                 return b == null;
             }
             return a.equals(b);
+        }
+    }
+
+    // 진행 단계와 남은 시간 보관 (BoardManager처럼 내부 클래스)
+    // 방장의 ClientHandler 스레드와 타이머 스레드가 같이 바꾸므로 synchronized
+    private class PhaseManager {
+        private String[] phases = { "WRITE", "GROUP", "VOTE", "RESULT" };
+        private String[] names = { "쓰기", "묶기", "투표", "결과" };
+        private int[] seconds = { 300, 300, 180, -1 }; // 단계별 제한 시간, -1은 타이머 없음
+
+        private int index = 0; // 지금 단계 번호
+        private boolean paused = true; // 처음에는 멈춤, 방장이 시작
+        private int remainSec = seconds[0];
+
+        // 서버를 다시 시작할 때 처음 상태로
+        public synchronized void reset() {
+            index = 0;
+            paused = true;
+            remainSec = seconds[0];
+        }
+
+        public synchronized PhaseChange makeMessage() {
+            PhaseChange msg = new PhaseChange(phases[index], paused);
+            msg.remainSec = remainSec;
+            return msg;
+        }
+
+        public synchronized String getName() {
+            return names[index];
+        }
+
+        public synchronized boolean canAddCard() {
+            return index == 0; // 쓰기
+        }
+
+        public synchronized boolean canMoveCard() {
+            return index <= 1; // 쓰기, 묶기
+        }
+
+        // 방장이 바라는 단계와 멈춤 여부로 바꾸기
+        // 바뀐 내용을 글로 돌려줌, 없는 단계면 null, 바뀐 것이 없으면 ""
+        public synchronized String change(String toPhase, boolean wantPaused) {
+            int to = -1;
+            for (int i = 0; i < phases.length; i++) {
+                if (phases[i].equals(toPhase)) {
+                    to = i;
+                }
+            }
+            if (to < 0) {
+                return null;
+            }
+
+            String result = "";
+            if (to != index) {
+                index = to;
+                remainSec = seconds[index];
+                result = "'" + names[index] + "' 단계로 넘겼습니다. ";
+            }
+
+            if (seconds[index] < 0) {
+                paused = true; // 결과 단계는 타이머 없음
+            } else if (wantPaused && !paused) {
+                paused = true;
+                result += "타이머를 멈췄습니다.";
+            } else if (!wantPaused && paused) {
+                paused = false;
+                result += "타이머를 시작했습니다.";
+            }
+            return result.trim();
+        }
+
+        // 1초 지남: 시간이 다 되어 다음 단계로 넘어가면 true
+        public synchronized boolean tick() {
+            if (paused || remainSec < 0) {
+                return false;
+            }
+
+            remainSec--;
+            if (remainSec > 0) {
+                return false;
+            }
+
+            // 결과 단계는 타이머가 없으므로 여기까지 오면 다음 단계가 항상 있음
+            index++;
+            remainSec = seconds[index];
+            if (remainSec < 0) {
+                paused = true;
+            }
+            return true;
         }
     }
 
