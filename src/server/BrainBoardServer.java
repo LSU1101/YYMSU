@@ -9,6 +9,7 @@ import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.io.*;
 import java.net.*;
+import java.util.HashMap;
 import java.util.Vector;
 
 public class BrainBoardServer {
@@ -365,7 +366,19 @@ public class BrainBoardServer {
                 printDisplay("시간 종료 > '" + phase.getName() + "' 단계로 넘어감");
                 announcePhase("시간이 다 되어 '" + phase.getName() + "' 단계로 넘어갑니다.");
             }
+            unlockExpiredCards();
             checkConnections();
+        }
+    }
+
+    // [16] 잡고 5초 동안 옮기지 않은 카드는 잠금 해제 (드래그를 놓지 않고 멈춘 경우)
+    private void unlockExpiredCards() {
+        Vector<IdeaCard> expired = board.unlockExpired();
+        for (int i = 0; i < expired.size(); i++) {
+            IdeaCard card = expired.get(i);
+            printDisplay("자동 잠금 해제 > " + card.cardId + " '" + card.text + "' (5초 지남)");
+            broadcastAll(card); // 잠금 풀린 카드
+            broadcastAll(new ActivityLog("'" + card.text + "' 카드를 5초 동안 옮기지 않아 잠금이 풀렸습니다."));
         }
     }
 
@@ -462,6 +475,19 @@ public class BrainBoardServer {
             }
         }
         return count;
+    }
+
+    // 이름 확인 → 방장 정하기 → 등록을 한 번에 (synchronized)
+    // 두 사람이 같은 이름으로 동시에 들어오면 둘 다 확인을 통과할 수 있어서 한 명씩 처리
+    private synchronized boolean registerUser(ClientHandler c, String name) {
+        if (isNameUsed(name)) {
+            return false;
+        }
+        userCount++;
+        c.userId = "U" + userCount;
+        c.host = (joinedCount() == 0); // 첫 입장자가 방장
+        c.userName = name;
+        return true;
     }
 
     // 이미 쓰고 있는 이름인지
@@ -593,15 +619,11 @@ public class BrainBoardServer {
                 sendMessage(new JoinResult(false, null, null, false, "이름은 1~20자로 입력하세요."));
                 return false;
             }
-            if (isNameUsed(name)) {
+            if (!registerUser(this, name)) {
                 sendMessage(new JoinResult(false, null, null, false, "이미 사용 중인 이름입니다."));
                 return false;
             }
 
-            userCount++;
-            userId = "U" + userCount;
-            host = (joinedCount() == 0); // 첫 입장자가 방장
-            userName = name;
             sessionToken = userId + "-" + System.currentTimeMillis();
 
             // [3] 본인에게 입장 성공, 재접속할 때 쓸 토큰도 같이
@@ -1038,12 +1060,14 @@ public class BrainBoardServer {
         private int cardCount = 0; // cardId 발급용 번호
         private int groupCount = 0; // groupId 발급용 번호
         private Vector<Vote> votes = new Vector<Vote>(); // 받은 표 (한 사람당 하나)
+        private HashMap<String, Long> lockTimes = new HashMap<String, Long>(); // cardId → 잡은 시각
 
         // 서버를 다시 시작할 때 비우기
         public synchronized void clear() {
             groups.clear();
             cards.clear();
             votes.clear();
+            lockTimes.clear();
             cardCount = 0;
             groupCount = 0;
         }
@@ -1160,6 +1184,7 @@ public class BrainBoardServer {
         public synchronized boolean lock(IdeaCard card, String name) {
             if (card.lockedBy == null || card.lockedBy.equals(name)) {
                 card.lockedBy = name;
+                lockTimes.put(card.cardId, System.currentTimeMillis());
                 return true;
             }
             return false;
@@ -1181,6 +1206,21 @@ public class BrainBoardServer {
             for (int i = 0; i < cards.size(); i++) {
                 IdeaCard card = cards.get(i);
                 if (name.equals(card.lockedBy)) {
+                    card.lockedBy = null;
+                    unlocked.add(card);
+                }
+            }
+            return unlocked;
+        }
+
+        // 잡은 지 5초가 지난 카드의 잠금을 풀고, 풀린 카드 목록 돌려주기
+        public synchronized Vector<IdeaCard> unlockExpired() {
+            Vector<IdeaCard> unlocked = new Vector<IdeaCard>();
+            long now = System.currentTimeMillis();
+
+            for (int i = 0; i < cards.size(); i++) {
+                IdeaCard card = cards.get(i);
+                if (card.lockedBy != null && now - lockTimes.get(card.cardId) > 5000) {
                     card.lockedBy = null;
                     unlocked.add(card);
                 }

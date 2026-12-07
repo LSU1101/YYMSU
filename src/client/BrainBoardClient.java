@@ -993,7 +993,15 @@ public class BrainBoardClient {
             }
             column.addCard(view, -1);
         } else {
+            boolean wasMine = myName != null && myName.equals(view.card.lockedBy);
             view.update(card, myName);
+
+            // [16] 끌던 카드의 잠금이 5초가 지나 풀림 → 끌기 취소 (놓아도 이동 요청 안 보냄)
+            if (wasMine && card.lockedBy == null && dragCard == view) {
+                dragCard = null;
+                view.setCursor(Cursor.getDefaultCursor());
+                printDisplay("[알림] 5초 동안 옮기지 않아 카드 잠금이 풀렸습니다.");
+            }
         }
     }
 
