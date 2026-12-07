@@ -34,6 +34,7 @@ public class BrainBoardClient {
     private boolean paused = true;
     private int remainSec = -1; // -1이면 타이머 없음
     private Thread countdownThread; // 남은 시간을 1초마다 줄여서 표시
+    private boolean voted = false; // 이번 투표에서 이미 투표함 (서버가 보낸 voters로 판단)
 
     // 가운데 칸 보드
     private JPanel boardPanel; // 칸들을 가로로 붙이는 패널
@@ -381,6 +382,13 @@ public class BrainBoardClient {
         // 단계 버튼은 방장만, 결과 단계에서는 끝
         startTimer.setEnabled(joined && host && remainSec >= 0);
         nextPhase.setEnabled(joined && host && phaseIndex < phases.length - 1);
+
+        // 투표 버튼은 투표 단계에만 보이고, 투표하면 꺼짐 (0번 미분류 칸은 투표 대상 아님)
+        for (int i = 1; i < columns.size(); i++) {
+            JButton vote = columns.get(i).voteButton;
+            vote.setVisible(phaseIndex == 2);
+            vote.setEnabled(joined && phaseIndex == 2 && !voted);
+        }
     }
 
     private boolean connectToServer() {
@@ -430,6 +438,7 @@ public class BrainBoardClient {
             connected = false;
             joined = false;
             host = false;
+            voted = false;
             frame.setTitle("BrainBoard");
             userList.setText("");
             showPhase(new PhaseChange(phases[0], true)); // 단계 표시도 처음으로
@@ -509,6 +518,8 @@ public class BrainBoardClient {
                 handleLockResult((LockResult) msg);
             } else if (msg instanceof PhaseChange) {
                 showPhase((PhaseChange) msg);
+            } else if (msg instanceof VoteResult) {
+                showVoteResult((VoteResult) msg);
             }
         } catch (IOException e) {
             if (receiveThread != null) {
@@ -625,11 +636,36 @@ public class BrainBoardClient {
             return; // 이미 있는 칸
         }
 
-        GroupColumn column = new GroupColumn(group.groupId, group.name);
+        final GroupColumn column = new GroupColumn(group.groupId, group.name);
+
+        // [18] 투표 버튼: 화면은 서버가 돌려준 VoteResult로 바뀜
+        column.voteButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sendMessage(new Vote(column.groupId));
+            }
+        });
+
         columns.add(column);
         boardPanel.add(column);
         boardPanel.revalidate();
         boardPanel.repaint();
+        updateButtonState();
+    }
+
+    // [19] 칸마다 받은 표와 순위 표시, 결과 단계면 1위 칸을 선정 주제로 표시
+    private void showVoteResult(VoteResult result) {
+        voted = result.voters.contains(myName);
+
+        for (int i = 0; i < result.ranking.size(); i++) {
+            RankInfo r = result.ranking.get(i);
+            GroupColumn column = findColumn(r.groupId);
+            if (column != null) {
+                boolean winner = phaseIndex == 3 && r.rank == 1 && r.count > 0;
+                column.showVotes(r.count, r.rank, winner);
+            }
+        }
+        updateButtonState();
     }
 
     // [11] 서버가 보낸 카드: 처음 보는 카드면 칸 맨 끝에 추가, 있던 카드면 모양만 갱신

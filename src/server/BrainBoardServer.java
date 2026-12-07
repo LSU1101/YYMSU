@@ -149,6 +149,7 @@ public class BrainBoardServer {
     private void disconnect() {
         timerThread = null;
         phase.reset(); // 다시 시작하면 쓰기 단계부터
+        board.clear(); // 보드와 투표도 처음부터
 
         try {
             acceptThread = null;
@@ -194,6 +195,37 @@ public class BrainBoardServer {
         }
         broadcastAll(new ActivityLog(text));
         broadcastAll(phase.makeMessage());
+
+        // 투표 단계: 0표 순위로 투표 시작, 결과 단계: 최종 순위와 선정 주제
+        if (phase.isVoting() || phase.isResult()) {
+            VoteResult result = board.makeVoteResult();
+            broadcastAll(result);
+            if (phase.isResult()) {
+                broadcastAll(new ActivityLog(makeTopicText(result)));
+            }
+        }
+    }
+
+    // 1위 칸이 선정 주제 (표가 같으면 공동 1위)
+    private String makeTopicText(VoteResult result) {
+        String names = "";
+        int count = 0;
+
+        for (int i = 0; i < result.ranking.size(); i++) {
+            RankInfo r = result.ranking.get(i);
+            if (r.rank == 1 && r.count > 0) {
+                if (names.length() > 0) {
+                    names += ", ";
+                }
+                names += "'" + r.name + "'";
+                count = r.count;
+            }
+        }
+
+        if (count == 0) {
+            return "투표가 없어 주제를 정하지 못했습니다.";
+        }
+        return "선정된 주제: " + names + " (" + count + "표)";
     }
 
     // 1초마다 남은 시간을 줄이고, 다 되면 다음 단계로
@@ -298,6 +330,8 @@ public class BrainBoardServer {
                         handleMove((CardMove) msg);
                     } else if (msg instanceof PhaseChange) {
                         handlePhase((PhaseChange) msg);
+                    } else if (msg instanceof Vote) {
+                        handleVote((Vote) msg);
                     } else {
                         sendMessage(new ErrorMessage("BAD_REQUEST", "아직 처리하지 않는 요청입니다."));
                     }
@@ -344,6 +378,9 @@ public class BrainBoardServer {
                 sendMessage(board.cards.get(i));
             }
             sendMessage(phase.makeMessage()); // 지금 단계와 남은 시간
+            if (phase.isVoting() || phase.isResult()) {
+                sendMessage(board.makeVoteResult()); // 지금까지의 투표 순위
+            }
 
             // [5][7] 전체에 입장 안내와 접속자 목록
             broadcasting(new ChatMessage("SERVER", userName + "님이 입장했습니다."));
@@ -474,6 +511,28 @@ public class BrainBoardServer {
             announcePhase(userName + "님이 " + result);
         }
 
+        // [18][19] 투표: 투표 단계에서 한 사람당 한 표, 받을 때마다 전체에 순위
+        private void handleVote(Vote req) {
+            if (!phase.isVoting()) {
+                sendMessage(new ErrorMessage("WRONG_PHASE", "투표는 투표 단계에서만 할 수 있습니다."));
+                return;
+            }
+
+            req.voterName = userName; // 투표한 사람은 서버가 채움
+            String error = board.addVote(req);
+            if ("BAD_REQUEST".equals(error)) {
+                sendMessage(new ErrorMessage("BAD_REQUEST", "없는 칸입니다."));
+                return;
+            }
+            if ("DUPLICATE_VOTE".equals(error)) {
+                sendMessage(new ErrorMessage("DUPLICATE_VOTE", "이미 투표했습니다."));
+                return;
+            }
+
+            broadcasting(new ActivityLog(userName + "님이 투표했습니다."));
+            broadcasting(board.makeVoteResult());
+        }
+
         // [6][7] 퇴장 처리
         private void removeUser() {
             users.removeElement(this);
@@ -558,6 +617,71 @@ public class BrainBoardServer {
         private Vector<IdeaCard> cards = new Vector<IdeaCard>(); // 이 순서가 칸 안의 카드 순서
         private int cardCount = 0; // cardId 발급용 번호
         private int groupCount = 0; // groupId 발급용 번호
+        private Vector<Vote> votes = new Vector<Vote>(); // 받은 표 (한 사람당 하나)
+
+        // 서버를 다시 시작할 때 비우기
+        public synchronized void clear() {
+            groups.clear();
+            cards.clear();
+            votes.clear();
+            cardCount = 0;
+            groupCount = 0;
+        }
+
+        // 표 하나 넣기, 성공이면 null, 실패면 오류 코드
+        public synchronized String addVote(Vote vote) {
+            if (vote.groupId == null || groupName(vote.groupId) == null) {
+                return "BAD_REQUEST"; // 미분류나 없는 칸
+            }
+            for (int i = 0; i < votes.size(); i++) {
+                if (votes.get(i).voterName.equals(vote.voterName)) {
+                    return "DUPLICATE_VOTE";
+                }
+            }
+            votes.add(vote);
+            return null;
+        }
+
+        // 칸별 표를 세어 많은 순서로 정렬한 순위 만들기
+        public synchronized VoteResult makeVoteResult() {
+            Vector<RankInfo> ranking = new Vector<RankInfo>();
+
+            for (int i = 0; i < groups.size(); i++) {
+                Group g = groups.get(i);
+                int count = 0;
+                for (int j = 0; j < votes.size(); j++) {
+                    if (votes.get(j).groupId.equals(g.groupId)) {
+                        count++;
+                    }
+                }
+
+                // 표가 더 많은 칸 앞에 끼워 넣기 (같으면 먼저 만든 칸이 앞)
+                int position = ranking.size();
+                for (int j = 0; j < ranking.size(); j++) {
+                    if (ranking.get(j).count < count) {
+                        position = j;
+                        break;
+                    }
+                }
+                ranking.add(position, new RankInfo(g.groupId, g.name, count, 0));
+            }
+
+            // 순위 매기기, 표가 같으면 같은 순위 (1, 1, 3 ...)
+            for (int i = 0; i < ranking.size(); i++) {
+                RankInfo r = ranking.get(i);
+                if (i > 0 && ranking.get(i - 1).count == r.count) {
+                    r.rank = ranking.get(i - 1).rank;
+                } else {
+                    r.rank = i + 1;
+                }
+            }
+
+            Vector<String> voters = new Vector<String>();
+            for (int i = 0; i < votes.size(); i++) {
+                voters.add(votes.get(i).voterName);
+            }
+            return new VoteResult(ranking, voters);
+        }
 
         // 새 카드를 미분류 칸 맨 끝에 추가
         public synchronized IdeaCard addCard(String text, String author) {
@@ -758,6 +882,14 @@ public class BrainBoardServer {
 
         public synchronized boolean canMoveCard() {
             return index <= 1; // 쓰기, 묶기
+        }
+
+        public synchronized boolean isVoting() {
+            return index == 2;
+        }
+
+        public synchronized boolean isResult() {
+            return index == 3;
         }
 
         // 방장이 바라는 단계와 멈춤 여부로 바꾸기

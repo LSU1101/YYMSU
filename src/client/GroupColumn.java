@@ -9,7 +9,9 @@ import java.util.Vector;
 public class GroupColumn extends JPanel {
     String groupId; // null이면 미분류 칸
     String name;
+    JButton voteButton; // 투표 단계에만 보임, 누르면 클라이언트가 Vote를 보냄
     private JLabel title;
+    private JLabel voteLabel;
     private JPanel cardPanel;
     private Vector<CardView> cards = new Vector<CardView>();
 
@@ -23,6 +25,18 @@ public class GroupColumn extends JPanel {
         title = new JLabel();
         title.setFont(new Font("Dialog", Font.BOLD, 14));
 
+        // 제목 줄: 칸 이름 + 표 수 + 투표 버튼
+        voteLabel = new JLabel();
+        voteLabel.setForeground(Color.BLUE);
+        voteButton = new JButton("투표");
+        voteButton.setVisible(false);
+        JPanel titlePanel = new JPanel();
+        titlePanel.setLayout(new BorderLayout());
+        titlePanel.setOpaque(false);
+        titlePanel.add(title, BorderLayout.NORTH);
+        titlePanel.add(voteLabel, BorderLayout.CENTER);
+        titlePanel.add(voteButton, BorderLayout.EAST);
+
         // 카드가 칸 높이만큼 늘어나지 않도록 NORTH에 붙임
         cardPanel = new JPanel();
         cardPanel.setLayout(new GridLayout(0, 1, 0, 6));
@@ -32,7 +46,7 @@ public class GroupColumn extends JPanel {
         wrapper.setOpaque(false);
         wrapper.add(cardPanel, BorderLayout.NORTH);
 
-        add(title, BorderLayout.NORTH);
+        add(titlePanel, BorderLayout.NORTH);
         add(wrapper, BorderLayout.CENTER);
 
         refresh();
@@ -77,6 +91,17 @@ public class GroupColumn extends JPanel {
             }
         }
         return index;
+    }
+
+    // 받은 표와 순위 표시, 1위면서 결과 단계면 노란색으로 선정 표시
+    public void showVotes(int count, int rank, boolean winner) {
+        voteLabel.setText(" " + count + "표 · " + rank + "위");
+        if (winner) {
+            setBackground(new Color(255, 220, 120));
+            voteLabel.setText(" " + count + "표 · 선정된 주제");
+        } else {
+            setBackground(new Color(235, 235, 235));
+        }
     }
 
     // 카드 목록대로 다시 붙이고 제목의 카드 수 갱신
