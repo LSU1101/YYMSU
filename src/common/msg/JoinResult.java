@@ -1,7 +1,5 @@
-// 2271424 이상언
 package common.msg;
 
-// [3][4] 입장 결과 (S -> C)
 public class JoinResult extends Message {
     private static final long serialVersionUID = 1L;
 

@@ -1,7 +1,6 @@
-// 2271424 이상언
 package common.msg;
 
-// [12] 그룹(칸) 만들기 (C -> S, S -> C)
+// 그룹(칸) 만들기
 public class Group extends Message {
     private static final long serialVersionUID = 1L;
 

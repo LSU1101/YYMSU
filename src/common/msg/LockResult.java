@@ -1,7 +1,6 @@
-// 2271424 이상언
 package common.msg;
 
-// [14] 잠금 요청 결과 (S -> C), 실패면 holderName이 잡고 있는 사람
+// 실패면 holderName이 잡고 있는 사람
 public class LockResult extends Message {
     private static final long serialVersionUID = 1L;
 

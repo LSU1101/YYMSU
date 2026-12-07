@@ -1,7 +1,6 @@
-// 2271424 이상언
 package common.msg;
 
-// [15] 카드 이동 (C -> S, S -> C), groupId가 null이면 미분류 칸
+// groupId가 null이면 미분류 칸
 public class CardMove extends Message {
     private static final long serialVersionUID = 1L;
 

@@ -1,8 +1,7 @@
-// 2271424 이상언
 package common.msg;
 
-// [10] 카드 등록 요청 (C -> S), cardId는 null로 보냄
-// [11] 카드 전체 전송 (S -> C), 화면은 이 메시지를 받아야 카드 추가
+// cardId는 null로 보냄
+// 화면은 이 메시지를 받아야 카드 추가
 public class IdeaCard extends Message {
     private static final long serialVersionUID = 1L;
 

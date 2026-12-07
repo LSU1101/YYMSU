@@ -1,7 +1,6 @@
-// 2271424 이상언
 package common.msg;
 
-// [2] 입장 요청 (C -> S), 연결 후 첫 메시지
+// 연결 후 첫 메시지
 public class JoinRequest extends Message {
     private static final long serialVersionUID = 1L;
 

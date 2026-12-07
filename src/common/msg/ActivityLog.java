@@ -1,7 +1,6 @@
-// 2271424 이상언
 package common.msg;
 
-// [20] 최근 활동 한 줄 (S -> C)
+// 최근 활동 한 줄
 public class ActivityLog extends Message {
     private static final long serialVersionUID = 1L;
 

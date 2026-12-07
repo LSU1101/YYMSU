@@ -1,4 +1,3 @@
-// 2271424 이상언
 package common.msg;
 
 import java.io.Serializable;
